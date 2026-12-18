@@ -1,4 +1,4 @@
-from agentic_chatbot_backend import chatbot, extract_text
+from backend.agentic_chatbot_backend import chatbot, extract_text
 from langchain_core.messages import HumanMessage
 import streamlit as st
 

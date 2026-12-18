@@ -4,3 +4,4 @@
 .cursorrules
 .venv
 *.pyc
+*.db*
