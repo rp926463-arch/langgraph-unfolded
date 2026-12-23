@@ -8,13 +8,49 @@ from dotenv import load_dotenv
 import os
 import sqlite3
 
+# tools
+from langgraph.prebuilt import ToolNode, tools_condition
+from langchain_tavily import TavilySearch
+from langchain_core.tools import tool
+import requests
+
 load_dotenv()
 
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.5-flash-lite",
-    google_api_key=os.getenv("GOOGLE_API_KEY"),
 )
 
+# Tools
+search_tool = TavilySearch(
+    max_results=5,
+    topic="general",
+    search_depth="advanced"
+)
+
+@tool
+def get_stock_price(symbol: str) -> dict:
+    """Fetch the latest stock price for a ticker symbol using Alpha Vantage."""
+    api_key = os.getenv("ALPHA_VANTAGE_API_KEY")
+    if not api_key:
+        return {"error": "ALPHA_VANTAGE_API_KEY is not set"}
+
+    response = requests.get(
+        "https://www.alphavantage.co/query",
+        params={
+            "function": "GLOBAL_QUOTE",
+            "symbol": symbol,
+            "apikey": api_key,
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
+
+# Make tool list
+tools = [search_tool, get_stock_price]
+
+#Make the LLM tool aware
+llm_with_tools = llm.bind_tools(tools)
 
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
@@ -22,9 +58,10 @@ class ChatState(TypedDict):
 
 def chat_node(state: ChatState) -> ChatState:
     message = state["messages"]
-    llm_response = llm.invoke(message)
+    llm_response = llm_with_tools.invoke(message)
     return {"messages": [llm_response]}
 
+tool_node = ToolNode(tools)
 
 def extract_text(content) -> str:
     """Gemini may return content as str, a text-part dict, or a list of parts."""
@@ -49,8 +86,10 @@ memory = SqliteSaver(conn=conn)
 
 graph = StateGraph(ChatState)
 graph.add_node("chat_node", chat_node)
+graph.add_node("tools", tool_node)
 graph.add_edge(START, "chat_node")
-graph.add_edge("chat_node", END)
+graph.add_conditional_edges("chat_node", tools_condition)
+graph.add_edge("tools", "chat_node")
 
 chatbot = graph.compile(checkpointer=memory)
 
