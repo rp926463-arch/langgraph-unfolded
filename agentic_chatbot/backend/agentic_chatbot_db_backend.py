@@ -81,7 +81,9 @@ def extract_text(content) -> str:
         return "".join(parts)
     return str(content)
 
-conn = sqlite3.connect(database="chatbot.db", check_same_thread=False)
+# Always use a DB next to this backend file (not dependent on process CWD)
+DB_PATH = os.path.join(os.path.dirname(__file__), "chatbot.db")
+conn = sqlite3.connect(database=DB_PATH, check_same_thread=False)
 memory = SqliteSaver(conn=conn)
 
 graph = StateGraph(ChatState)
@@ -94,9 +96,56 @@ graph.add_edge("tools", "chat_node")
 chatbot = graph.compile(checkpointer=memory)
 
 def get_all_threads():
-    all_threads = set()
+    """Return thread IDs sorted by most recent checkpoint first."""
+    latest_by_thread = {}
 
     for ckpt in memory.list(None):
-        all_threads.add(ckpt.config.get("configurable", {}).get("thread_id"))
-    return list(all_threads)
+        thread_id = ckpt.config.get("configurable", {}).get("thread_id")
+        checkpoint_id = ckpt.config.get("configurable", {}).get("checkpoint_id", "")
+        if not thread_id:
+            continue
+        # LangGraph checkpoint_ids are time-ordered; keep the newest per thread
+        if (
+            thread_id not in latest_by_thread
+            or checkpoint_id > latest_by_thread[thread_id]
+        ):
+            latest_by_thread[thread_id] = checkpoint_id
+
+    return sorted(
+        latest_by_thread.keys(),
+        key=lambda tid: latest_by_thread[tid],
+        reverse=True,
+    )
+
+
+def _title_from_messages(messages) -> str:
+    """ChatGPT-style title: first user message, truncated."""
+    for message in messages:
+        if isinstance(message, HumanMessage):
+            text = extract_text(message.content).strip().replace("\n", " ")
+            if text:
+                return text[:48] + ("…" if len(text) > 48 else "")
+    return "New chat"
+
+
+def get_conversation_list():
+    """
+    Conversations for the sidebar, ChatGPT-style:
+    - only threads that already have messages
+    - newest activity first
+    - human-readable titles from the first user message
+    """
+    conversations = []
+    for thread_id in get_all_threads():
+        state = chatbot.get_state({"configurable": {"thread_id": thread_id}})
+        messages = state.values.get("messages", [])
+        if not messages:
+            continue
+        conversations.append(
+            {
+                "thread_id": thread_id,
+                "title": _title_from_messages(messages),
+            }
+        )
+    return conversations
 

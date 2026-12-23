@@ -4,14 +4,15 @@
 import sys
 import os
 
-PROJECT_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..")
-)
-
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from backend.agentic_chatbot_db_backend import chatbot, extract_text, get_all_threads
+from backend.agentic_chatbot_db_backend import (
+    chatbot,
+    extract_text,
+    get_conversation_list,
+)
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 import streamlit as st
 import uuid
@@ -21,39 +22,17 @@ import json
 def generate_thread_id():
     return str(uuid.uuid4())
 
-# Add new thread id to conversation list
-def add_thread(thread_id):
-    # prevent same thread for getting added multiple times
-    if thread_id not in st.session_state["chat_threads"]:
-        st.session_state["chat_threads"].append(thread_id)
 
-# Load the message history for a specific thread
 def load_conversation(thread_id):
-
-    # Get the saved state for the selected thread
-    state = chatbot.get_state(
-        config={
-            "configurable": {
-                "thread_id": thread_id
-            }
-        }
-    )
-
-    # Return saved messages from the state
-    # Return an empty list if no messages are found
+    state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
     return state.values.get("messages", [])
 
-# Create completely new chat conversation
-def reset_chat():
 
-    # Generate and assign a new thread ID
+def start_new_chat():
+    """Like ChatGPT: blank canvas, not listed in sidebar until first message."""
     st.session_state["thread_id"] = generate_thread_id()
-
-    # Clear the current chat messages from the UI
     st.session_state["message_history"] = []
-
-    # Add a new thread to the conversation list
-    add_thread(st.session_state["thread_id"])
+    st.session_state["is_new_chat"] = True
 
 
 def format_tool_args(args) -> str:
@@ -64,7 +43,6 @@ def format_tool_args(args) -> str:
 
 
 def tool_call_pill(tool_name: str) -> str:
-    """Render a compact tool-call chip like the agent UI screenshot."""
     return f"""
     <div style="
         display:inline-flex;
@@ -86,7 +64,6 @@ def tool_call_pill(tool_name: str) -> str:
 
 
 def messages_to_ui_history(messages):
-    """Convert LangGraph messages into Streamlit chat history, including tool events."""
     temp_messages = []
     for message in messages:
         if isinstance(message, HumanMessage):
@@ -180,55 +157,70 @@ def stream_assistant_response(user_text: str, config: dict):
             }
 
 
+# ========================= App bootstrap =========================
+st.set_page_config(page_title="Agentic Chatbot", page_icon="💬", layout="centered")
 st.title("Agentic Chatbot with langgraph")
 
 # initialize message history in session state
 if "message_history" not in st.session_state:
     st.session_state["message_history"] = []
 
-# create list for storing all conversation thread IDs
-if "chat_threads" not in st.session_state:
-    st.session_state["chat_threads"] = get_all_threads()
-
-# Create a thread id when app runs for the first time
 if "thread_id" not in st.session_state:
-    st.session_state["thread_id"] = generate_thread_id()
+    start_new_chat()
 
-# Add the current thread to the conversation list
-add_thread(st.session_state["thread_id"])
+if "is_new_chat" not in st.session_state:
+    st.session_state["is_new_chat"] = not bool(st.session_state["message_history"])
 
-# ========================= Sidebar threading feature =========================
-# Add side bar for selecting conversation thread using streamlit sidebar
-st.sidebar.title("My Conversation")
+# Always load sidebar from DB (newest first). Empty drafts are not listed.
+conversations = get_conversation_list()
 
+# ========================= Sidebar =========================
+st.sidebar.title("Chats")
 
-# Create button to add new thread
-if st.sidebar.button("New Chat"):
-    # reset current chat and create new thread
-    reset_chat()
-
-    # rerun the streamlit app to update the interface
+if st.sidebar.button("＋ New chat", use_container_width=True):
+    start_new_chat()
     st.rerun()
 
-# Display all the conversation threads in reverse order
-# This shows newest conversations at the top of the sidebar
-for thread_id in st.session_state["chat_threads"][::-1]:
-    if st.sidebar.button(str(thread_id), key=thread_id):
-        st.session_state["thread_id"] = thread_id
+st.sidebar.caption("Recent")
 
-        # Load the message history for the selected thread
-        messages = load_conversation(thread_id)
-        st.session_state["message_history"] = messages_to_ui_history(messages)
-        st.rerun()
+if not conversations:
+    st.sidebar.write("No conversations yet")
+else:
+    for convo in conversations:
+        thread_id = convo["thread_id"]
+        title = convo["title"]
+        is_active = (
+            thread_id == st.session_state["thread_id"]
+            and not st.session_state.get("is_new_chat", False)
+        )
+        label = f"• {title}" if is_active else title
 
-# ========================= Main chat interface =========================
+        if st.sidebar.button(
+            label,
+            key=f"convo-{thread_id}",
+            use_container_width=True,
+            type="primary" if is_active else "secondary",
+        ):
+            st.session_state["thread_id"] = thread_id
+            st.session_state["is_new_chat"] = False
+            st.session_state["message_history"] = messages_to_ui_history(
+                load_conversation(thread_id)
+            )
+            st.rerun()
+
+# ========================= Main chat =========================
+if not st.session_state["message_history"]:
+    st.markdown("### How can I help you today?")
+
 for message in st.session_state["message_history"]:
     render_history_item(message)
 
-user_input = st.chat_input("Ask Anything..")
+user_input = st.chat_input("Ask anything…")
 
-# handle user input
 if user_input:
+    # First message promotes this draft into a real sidebar conversation
+    st.session_state["is_new_chat"] = False
+
     st.session_state["message_history"].append(
         {"role": "user", "kind": "text", "content": user_input}
     )
@@ -244,7 +236,7 @@ if user_input:
 
     with st.chat_message("assistant"):
         thinking = st.empty()
-        thinking.markdown("⏳ **Agent is thinking...**")
+        thinking.markdown("Agent is thinking...")
 
         answer_box = st.empty()
         tool_area = st.container()
@@ -307,3 +299,6 @@ if user_input:
             st.session_state["message_history"].append(
                 {"role": "assistant", "kind": "text", "content": final_answer}
             )
+
+    # Rerun so the new/updated chat jumps to top of sidebar with a title
+    st.rerun()
