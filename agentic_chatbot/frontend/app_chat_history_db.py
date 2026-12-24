@@ -246,7 +246,7 @@ if user_input:
 
         for event in stream_assistant_response(user_input, CONFIG):
             if event["type"] == "tool_call":
-                thinking.markdown("⏳ **Agent is thinking...**")
+                thinking.markdown("Agent is thinking...")
                 key = f"{event['tool_name']}:{event['content']}"
                 if key in seen_tool_calls:
                     continue
@@ -271,7 +271,7 @@ if user_input:
                 )
 
             elif event["type"] == "tool_result":
-                thinking.markdown("⏳ **Agent is thinking...**")
+                thinking.markdown("Agent is thinking...")
                 with tool_area:
                     with st.expander(
                         f"Result from `{event['tool_name']}`",
