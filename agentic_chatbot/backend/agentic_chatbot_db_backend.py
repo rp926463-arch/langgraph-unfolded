@@ -20,6 +20,9 @@ from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
 
+#HITL
+from langgraph.types import interrupt, Command
+
 load_dotenv()
 
 llm = ChatGoogleGenerativeAI(
@@ -166,8 +169,36 @@ def rag_tool(query: str) -> str:
 
     return "\n\n".join(formatted_documents)
 
+@tool
+def purchase_stock(symbol: str, quantity: int) -> dict:
+    """
+    Simulate purchasing a given quantity of a stock symbol.
+
+    HUMAN-IN-THE-LOOP:
+    Before confirming the purchase, this tool will interrupt
+    and wait for a human decision ("yes" / anything else).
+    """
+    # This pauses the graph and returns control to the caller
+    decision = interrupt(f"Approve buying {quantity} shares of {symbol}? (yes/no)")
+
+    if isinstance(decision, str) and decision.lower() == "yes":
+        return {
+            "status": "success",
+            "message": f"Purchase order placed for {quantity} shares of {symbol}.",
+            "symbol": symbol,
+            "quantity": quantity,
+        }
+    
+    else:
+        return {
+            "status": "cancelled",
+            "message": f"Purchase of {quantity} shares of {symbol} was declined by human.",
+            "symbol": symbol,
+            "quantity": quantity,
+        }
+
 # Make tool list
-tools = [search_tool, get_stock_price, rag_tool]
+tools = [search_tool, get_stock_price, rag_tool, purchase_stock]
 
 #Make the LLM tool aware
 llm_with_tools = llm.bind_tools(tools)
@@ -193,7 +224,9 @@ def chat_node(state: ChatState):
             "Always retrieve relevant document content before answering PDF-related questions.\n"
             "- Use `tavily_search` / search tool for current events, recent information, "
             "or information that requires an internet search.\n"
-            "- Use `get_stock_price` when the user asks for the current price of a stock.\n\n"
+            "- Use `get_stock_price` when the user asks for the current price of a stock.\n"
+            "- Use `purchase_stock` when the user wants to buy shares. "
+            "This tool requires human approval before completing.\n\n"
 
             "Answer general questions directly when no tool is required. "
             "Do not invent information from the uploaded document. "
@@ -297,4 +330,50 @@ def get_conversation_list():
             }
         )
     return conversations
+
+
+# # -------------------
+# # Simple usage example (CLI with HITL) execute using backend/python agentic_chatbot_db_backend.py
+# # -------------------
+# if __name__ == "__main__":
+#     print("🤖 Agentic Chatbot CLI\n")
+#     print("Type 'exit' to quit.\n")
+    
+#     # Use a fixed thread_id so the conversation is persisted in memory
+#     thread_id = "demo-thread"
+
+#     while True:
+#         user_input = input("You: ")
+#         if user_input.lower().strip() in {"exit", "quit"}:
+#             print("Goodbye!")
+#             break
+
+#         # Build initial state for this turn
+#         state = {"messages": [HumanMessage(content=user_input)]}
+
+#         # Run the graph (may hit an interrupt)
+#         result = chatbot.invoke(
+#             state,
+#             config={"configurable": {"thread_id": thread_id}},
+#         )
+
+#         # Check for HITL interrupt from purchase_stock
+#         interrupts = result.get("__interrupt__", [])
+
+#         if interrupts:
+#             # Our interrupt payload is the string we passed to interrupt(...)
+#             prompt_to_human = interrupts[0].value
+#             print(f"HITL: {prompt_to_human}")
+#             decision = input("Your decision: ").strip().lower()
+
+#             # Resume graph with the human decision ("yes" / "no" / whatever)
+#             result = chatbot.invoke(
+#                 Command(resume=decision),
+#                 config={"configurable": {"thread_id": thread_id}},
+#             )
+
+#         # Get the latest message from the assistant
+#         messages = result["messages"]
+#         last_msg = messages[-1]
+#         print(f"Bot: {last_msg.content[0]['text']}\n")
 
