@@ -3,6 +3,8 @@
 
 import sys
 import os
+import tempfile
+from pathlib import Path
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -12,13 +14,18 @@ from backend.agentic_chatbot_db_backend import (
     chatbot,
     extract_text,
     get_conversation_list,
+    ingest_rag_document,
 )
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 import streamlit as st
 import uuid
 import json
 
-# Generate a unique thread ID
+
+UPLOAD_DIR = os.path.join(PROJECT_ROOT, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
 def generate_thread_id():
     return str(uuid.uuid4())
 
@@ -33,6 +40,7 @@ def start_new_chat():
     st.session_state["thread_id"] = generate_thread_id()
     st.session_state["message_history"] = []
     st.session_state["is_new_chat"] = True
+    st.session_state["attached_pdf"] = None
 
 
 def format_tool_args(args) -> str:
@@ -59,6 +67,35 @@ def tool_call_pill(tool_name: str) -> str:
     ">
         <span style="opacity:0.8;">⚙️</span>
         <span style="color:#6ea8fe; font-weight:600;">{tool_name}</span>
+    </div>
+    """
+
+
+def pdf_chip(filename: str) -> str:
+    """ChatGPT-style PDF attachment chip."""
+    return f"""
+    <div style="
+        display:inline-flex;
+        align-items:center;
+        gap:10px;
+        padding:10px 14px;
+        margin:4px 0 10px 0;
+        border-radius:12px;
+        border:1px solid rgba(220,80,80,0.35);
+        background:rgba(180,40,40,0.12);
+        width:fit-content;
+        max-width:100%;
+    ">
+        <div style="
+            background:#e53935;
+            color:white;
+            font-weight:700;
+            font-size:0.72rem;
+            padding:6px 8px;
+            border-radius:6px;
+            letter-spacing:0.04em;
+        ">PDF</div>
+        <div style="color:#f0f0f0; font-size:0.92rem;">{filename}</div>
     </div>
     """
 
@@ -108,7 +145,9 @@ def messages_to_ui_history(messages):
 def render_history_item(message: dict):
     kind = message.get("kind", "text")
     with st.chat_message(message["role"]):
-        if kind == "tool_call":
+        if kind == "pdf":
+            st.markdown(pdf_chip(message["content"]), unsafe_allow_html=True)
+        elif kind == "tool_call":
             st.markdown(
                 tool_call_pill(message.get("tool_name", "tool")),
                 unsafe_allow_html=True,
@@ -124,6 +163,18 @@ def render_history_item(message: dict):
                 st.code(message["content"])
         else:
             st.markdown(message["content"])
+
+
+def save_uploaded_pdf(uploaded_file) -> str:
+    """Persist uploaded PDF under uploads/ and return absolute path."""
+    safe_name = Path(uploaded_file.name).name
+    if not safe_name.lower().endswith(".pdf"):
+        raise ValueError("Only PDF files are supported.")
+
+    dest = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_name}")
+    with open(dest, "wb") as f:
+        f.write(uploaded_file.getvalue())
+    return dest
 
 
 def stream_assistant_response(user_text: str, config: dict):
@@ -157,6 +208,80 @@ def stream_assistant_response(user_text: str, config: dict):
             }
 
 
+def run_assistant_turn(user_text: str):
+    CONFIG = {
+        "configurable": {"thread_id": st.session_state["thread_id"]},
+        "metadata": {"thread_id": st.session_state["thread_id"]},
+        "run_name": "chat_with_assistant",
+    }
+
+    with st.chat_message("assistant"):
+        thinking = st.empty()
+        thinking.markdown("⏳ **Agent is thinking...**")
+
+        answer_box = st.empty()
+        tool_area = st.container()
+
+        final_answer = ""
+        seen_tool_calls = set()
+
+        for event in stream_assistant_response(user_text, CONFIG):
+            if event["type"] == "tool_call":
+                thinking.markdown("⏳ **Agent is thinking...**")
+                key = f"{event['tool_name']}:{event['content']}"
+                if key in seen_tool_calls:
+                    continue
+                seen_tool_calls.add(key)
+
+                with tool_area:
+                    st.markdown(
+                        tool_call_pill(event["tool_name"]),
+                        unsafe_allow_html=True,
+                    )
+                    if event.get("content") and event["content"] not in ("{}", "null"):
+                        with st.expander("Arguments", expanded=False):
+                            st.code(event["content"], language="json")
+
+                st.session_state["message_history"].append(
+                    {
+                        "role": "assistant",
+                        "kind": "tool_call",
+                        "tool_name": event["tool_name"],
+                        "content": event["content"],
+                    }
+                )
+
+            elif event["type"] == "tool_result":
+                thinking.markdown("⏳ **Agent is thinking...**")
+                with tool_area:
+                    with st.expander(
+                        f"Result from `{event['tool_name']}`",
+                        expanded=False,
+                    ):
+                        st.code(event["content"])
+
+                st.session_state["message_history"].append(
+                    {
+                        "role": "assistant",
+                        "kind": "tool_result",
+                        "tool_name": event["tool_name"],
+                        "content": event["content"],
+                    }
+                )
+
+            elif event["type"] == "token":
+                thinking.empty()
+                final_answer += event["content"]
+                answer_box.markdown(final_answer)
+
+        thinking.empty()
+        if final_answer:
+            answer_box.markdown(final_answer)
+            st.session_state["message_history"].append(
+                {"role": "assistant", "kind": "text", "content": final_answer}
+            )
+
+
 # ========================= App bootstrap =========================
 st.set_page_config(page_title="Agentic Chatbot", page_icon="💬", layout="centered")
 st.title("Agentic Chatbot with langgraph")
@@ -171,7 +296,9 @@ if "thread_id" not in st.session_state:
 if "is_new_chat" not in st.session_state:
     st.session_state["is_new_chat"] = not bool(st.session_state["message_history"])
 
-# Always load sidebar from DB (newest first). Empty drafts are not listed.
+if "attached_pdf" not in st.session_state:
+    st.session_state["attached_pdf"] = None
+
 conversations = get_conversation_list()
 
 # ========================= Sidebar =========================
@@ -215,90 +342,93 @@ if not st.session_state["message_history"]:
 for message in st.session_state["message_history"]:
     render_history_item(message)
 
-user_input = st.chat_input("Ask anything…")
-
-if user_input:
-    # First message promotes this draft into a real sidebar conversation
-    st.session_state["is_new_chat"] = False
-
-    st.session_state["message_history"].append(
-        {"role": "user", "kind": "text", "content": user_input}
+# Show currently attached PDF (ChatGPT-style chip above the composer)
+if st.session_state.get("attached_pdf"):
+    st.markdown(
+        pdf_chip(st.session_state["attached_pdf"]["name"]),
+        unsafe_allow_html=True,
     )
+    st.caption("PDF attached — ask questions about this document.")
 
-    with st.chat_message("user"):
-        st.text(user_input)
+# ChatGPT-like composer: text + PDF attachment via the + / paperclip control
+chat_value = st.chat_input(
+    "Ask anything…",
+    accept_file=True,
+    file_type=["pdf"],
+)
 
-    CONFIG = {
-        "configurable": {"thread_id": st.session_state["thread_id"]},
-        "metadata": {"thread_id": st.session_state["thread_id"]},
-        "run_name": "chat_with_assistant",
-    }
+if chat_value:
+    # Streamlit may return str (older) or ChatInputValue (with .text / .files)
+    if isinstance(chat_value, str):
+        user_text = chat_value.strip()
+        uploaded_files = []
+    else:
+        user_text = (chat_value.text or "").strip()
+        uploaded_files = list(chat_value.files or [])
 
-    with st.chat_message("assistant"):
-        thinking = st.empty()
-        thinking.markdown("Agent is thinking...")
+    pdf_files = [f for f in uploaded_files if f.name.lower().endswith(".pdf")]
 
-        answer_box = st.empty()
-        tool_area = st.container()
+    # --- PDF upload / ingest (no text required) ---
+    if pdf_files:
+        uploaded = pdf_files[0]
+        with st.chat_message("user"):
+            st.markdown(pdf_chip(uploaded.name), unsafe_allow_html=True)
 
-        final_answer = ""
-        seen_tool_calls = set()
+        st.session_state["message_history"].append(
+            {"role": "user", "kind": "pdf", "content": uploaded.name}
+        )
+        st.session_state["is_new_chat"] = False
 
-        for event in stream_assistant_response(user_input, CONFIG):
-            if event["type"] == "tool_call":
-                thinking.markdown("Agent is thinking...")
-                key = f"{event['tool_name']}:{event['content']}"
-                if key in seen_tool_calls:
-                    continue
-                seen_tool_calls.add(key)
+        with st.chat_message("assistant"):
+            with st.spinner("Reading PDF and building search index…"):
+                try:
+                    saved_path = save_uploaded_pdf(uploaded)
+                    result = ingest_rag_document(saved_path)
+                except Exception as exc:
+                    result = {"status": "error", "message": str(exc)}
 
-                with tool_area:
-                    st.markdown(
-                        tool_call_pill(event["tool_name"]),
-                        unsafe_allow_html=True,
-                    )
-                    if event.get("content") and event["content"] not in ("{}", "null"):
-                        with st.expander("Arguments", expanded=False):
-                            st.code(event["content"], language="json")
-
+            if result.get("status") == "ok":
+                st.session_state["attached_pdf"] = {
+                    "name": uploaded.name,
+                    "path": saved_path,
+                    "chunks": result.get("chunks"),
+                    "pages": result.get("pages"),
+                }
+                ack = (
+                    f"I've indexed **{uploaded.name}** "
+                    f"({result.get('pages', '?')} pages, "
+                    f"{result.get('chunks', '?')} chunks). "
+                    "Ask me anything about this PDF."
+                )
+                st.markdown(ack)
                 st.session_state["message_history"].append(
-                    {
-                        "role": "assistant",
-                        "kind": "tool_call",
-                        "tool_name": event["tool_name"],
-                        "content": event["content"],
-                    }
+                    {"role": "assistant", "kind": "text", "content": ack}
+                )
+            else:
+                err = result.get("message", "Failed to process PDF.")
+                st.error(err)
+                st.session_state["message_history"].append(
+                    {"role": "assistant", "kind": "text", "content": err}
                 )
 
-            elif event["type"] == "tool_result":
-                thinking.markdown("Agent is thinking...")
-                with tool_area:
-                    with st.expander(
-                        f"Result from `{event['tool_name']}`",
-                        expanded=False,
-                    ):
-                        st.code(event["content"])
-
-                st.session_state["message_history"].append(
-                    {
-                        "role": "assistant",
-                        "kind": "tool_result",
-                        "tool_name": event["tool_name"],
-                        "content": event["content"],
-                    }
-                )
-
-            elif event["type"] == "token":
-                thinking.empty()
-                final_answer += event["content"]
-                answer_box.markdown(final_answer)
-
-        thinking.empty()
-        if final_answer:
-            answer_box.markdown(final_answer)
+        # If user also typed a question with the PDF, answer it next
+        if user_text:
             st.session_state["message_history"].append(
-                {"role": "assistant", "kind": "text", "content": final_answer}
+                {"role": "user", "kind": "text", "content": user_text}
             )
+            with st.chat_message("user"):
+                st.text(user_text)
+            run_assistant_turn(user_text)
 
-    # Rerun so the new/updated chat jumps to top of sidebar with a title
-    st.rerun()
+        st.rerun()
+
+    # --- Text-only message ---
+    elif user_text:
+        st.session_state["is_new_chat"] = False
+        st.session_state["message_history"].append(
+            {"role": "user", "kind": "text", "content": user_text}
+        )
+        with st.chat_message("user"):
+            st.text(user_text)
+        run_assistant_turn(user_text)
+        st.rerun()

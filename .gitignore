@@ -5,3 +5,5 @@
 .venv
 *.pyc
 *.db*
+faiss_db/
+uploads/
